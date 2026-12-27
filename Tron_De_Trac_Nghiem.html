@@ -24,6 +24,7 @@
       tryNext();
     })();
   </script>
+  <script src="print_docx_exporter.js?v=20261227-adaptive-table-levels"></script>
 
   <style>
     :root{
@@ -109,13 +110,13 @@
     .btnpill input{margin:0;}
 
     /* MODAL XEM TRƯỚC */
-    .modal-overlay{position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.7); z-index:9999; display:none; justify-content:center; align-items:flex-start; overflow-y:auto; padding:20px;}
-    .modal-container{background:#e5e7eb; width:100%; max-width:900px; border-radius:8px; box-shadow:0 10px 25px rgba(0,0,0,0.3); display:flex; flex-direction:column; margin-bottom:40px; margin-top:20px;}
-    .modal-header{background:#fff; padding:12px 20px; display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #d1d5db; position:sticky; top:0; z-index:10; border-radius:8px 8px 0 0;}
+    .modal-overlay{position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.7); z-index:9999; display:none; justify-content:center; align-items:flex-start; overflow:hidden; padding:20px;}
+    .modal-container{background:#e5e7eb; width:100%; max-width:900px; max-height:min(1123px, calc(100% - 40px)); border-radius:8px; box-shadow:0 10px 25px rgba(0,0,0,0.3); display:flex; flex-direction:column; overflow:hidden; margin:20px 0;}
+    .modal-header{background:#fff; padding:12px 20px; display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #d1d5db; flex:0 0 auto; position:relative; z-index:10; border-radius:8px 8px 0 0;}
     .modal-header h3{margin:0; font-size:15px; color:var(--primary); display:flex; align-items:center; gap:6px;}
     .modal-header button{background:#e74c3c; color:white; border:none; font-weight:bold; min-width:80px; padding:8px 16px; border-radius:6px; cursor:pointer; box-shadow:0 3px 0 #b91c1c; margin-bottom:3px;}
     .modal-header button:active{transform:translateY(3px); box-shadow:0 0px 0 #b91c1c;}
-    .modal-body.paper{background:#fff; margin:20px auto; padding:40px 50px; width:100%; max-width:794px; min-height:1123px; box-shadow:0 4px 6px rgba(0,0,0,0.1); color:#000; overflow:hidden;}
+    .modal-body.paper{background:#fff; margin:20px auto; padding:40px 50px; width:100%; max-width:794px; min-height:0; flex:1 1 auto; box-shadow:0 4px 6px rgba(0,0,0,0.1); color:#000; overflow-y:auto; overflow-x:hidden; overscroll-behavior:contain; scrollbar-gutter:stable;}
     .preview-flex-row{display:flex; width:100%;}
     .preview-flex-col{flex:1;}
   </style>
@@ -399,8 +400,21 @@
               "u => u",
               "strike => del",
               "b => b",
-              "i => i"
+              "i => i",
+              "p[style-name='DamSan Align Center'] => p.damsan-align-center:fresh",
+              "p[style-name='DamSan Align Right'] => p.damsan-align-right:fresh",
+              "p[style-name='DamSan Align Left'] => p.damsan-align-left:fresh",
+              "p[style-name='DamSan Align Justify'] => p.damsan-align-justify:fresh"
           ],
+          // Mammoth normally drops paragraph alignment. Map explicit Word alignment
+          // to dedicated HTML classes, without changing the text or runs.
+          ...(mammoth.transforms && mammoth.transforms.paragraph ? {
+              transformDocument: mammoth.transforms.paragraph(paragraph => {
+                  const names = {center: "Center", right: "Right", left: "Left", both: "Justify", justify: "Justify"};
+                  const name = !paragraph.numbering && names[paragraph.alignment];
+                  return name ? {...paragraph, styleId: "DamSanAlign" + name, styleName: "DamSan Align " + name} : paragraph;
+              })
+          } : {}),
           convertImage: mammoth.images.imgElement(img => {
               return img.read("base64").then(b64 => compressImage(b64, img.contentType));
           })
@@ -468,8 +482,7 @@
         htmlT = document.getElementById("pasteArea").innerHTML; if(htmlT.length < 30) throw new Error("Vui lòng dán đề gốc.");
       }
       
-      const fixedHtml = autoFixHTML(htmlT);
-      processMixing(fixedHtml);
+      processMixing(htmlT);
 
     }catch(e){ setBusy(false); setLog("❌ Lỗi: " + e.message); }
   }
@@ -546,7 +559,7 @@
 
   function findStyledAnswer(qHtml, letter, chunkHtml) {
       if (/<u\b|<\/u>|text-decoration\s*:\s*underline|<b\b|<\/b>|<strong>|<\/strong>|color\s*:\s*(?:red|#f00|rgb\(\s*255\s*,\s*0\s*,\s*0\s*\))/i.test(chunkHtml)) return true;
-      let re = new RegExp(`<[^>]*?(?:color\\s*:\\s*(?:red|#f00|rgb\\(\\s*255\\s*,\\s*0\\s*,\\s*0\\s*\\))|\\bb\\b|strong|\\bu\\b|text-decoration\\s*:\\s*underline)[^>]*>(?:\\s|<[^>]+>)*${letter}(?:\\s|<[^>]+>)*[.){/\\\\]`, 'i');
+      let re = new RegExp(`<(?!/)[^>]*?(?:color\\s*:\\s*(?:red|#f00|rgb\\(\\s*255\\s*,\\s*0\\s*,\\s*0\\s*\\))|\\bb\\b|strong|\\bu\\b|text-decoration\\s*:\\s*underline)[^>]*>(?:\\s|<[^>]+>)*${letter}(?:\\s|<[^>]+>)*[.){/\\\\]`, 'i');
       if (re.test(qHtml)) return true;
       return false;
   }
@@ -572,21 +585,116 @@
     }
   }
 
+  // Treat each table and its layout paragraphs as indivisible content. A table
+  // can contain strings resembling "Câu 2:", "a)" or "Đáp án:"; none are markers.
+  function protectExamBlocks(html) {
+    // Plain exams do not require a DOM round trip; retain the existing parser path.
+    if (!/<table\b/i.test(html)) return {html: html, restore: value => value || ''};
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const root = template.content;
+    const paragraphs = new Set();
+    const paragraph = el => el && /^(P|DIV)$/i.test(el.tagName) && !el.querySelector('table,p,div');
+    const textOf = el => (el && el.textContent || '').trim();
+    const marker = text => /^(?:\[(?:NB|TH|VD|VDC)\]\s*)?(?:#|Câu\s*\d+\s*[:.\-]|PH(?:ẦN|AN)\s*(?:[123]|I{1,3})\b|[a-d]\s*[.)/]|Đáp\s*án\s*[:.])/i.test(text);
+    const unit = text => /^\(?\s*Đơn\s*vị\s*[:(]/i.test(text);
+    const source = text => /^\(?\s*Nguồn\s*[:(]/i.test(text);
+    function alignment(el) {
+      return ['center','right','left','justify'].find(value => el.classList.contains('damsan-align-' + value))
+        || String(el.style.textAlign || el.getAttribute('align') || '').toLowerCase();
+    }
+    function keep(el, fallback) {
+      if (!paragraph(el) || marker(textOf(el))) return;
+      const align = alignment(el) || fallback;
+      if (!['center','right','left','justify'].includes(align)) return;
+      el.style.textAlign = align;
+      paragraphs.add(el);
+    }
+    // Explicit alignment wins. For Word imports without paragraph alignment,
+    // only infer roles immediately adjacent to a table, not arbitrary text.
+    const tables = Array.from(root.querySelectorAll('table')).filter(el => !el.parentElement || !el.parentElement.closest('table'));
+    for (const table of tables) {
+      let before = table.previousElementSibling;
+      const after = table.nextElementSibling;
+      const hasUnit = paragraph(before) && unit(textOf(before));
+      if (hasUnit) {
+        keep(before, 'right');
+        before = before.previousElementSibling;
+      }
+      if (paragraph(before) && !marker(textOf(before)) && !/^(?:cho|dựa vào|căn cứ|bảng số liệu sau)/i.test(textOf(before))) {
+        const title = textOf(before);
+        const bold = before.querySelector('b,strong') || /bold|[6-9]00/.test(before.style.fontWeight);
+        keep(before, title && (hasUnit || bold || (title === title.toUpperCase() && /[A-ZÀ-Ỹ]/u.test(title))) ? 'center' : '');
+      }
+      if (paragraph(after) && source(textOf(after))) keep(after, 'right');
+      // Apply explicit alignments to table cells as well (Mammoth style map).
+      for (const el of table.querySelectorAll('p,div')) {
+        const align = alignment(el);
+        if (['center','right','left','justify'].includes(align)) el.style.textAlign = align;
+      }
+    }
+    const blocks = [];
+    let prefix = 'DAMSAN_BLOCK_';
+    while (html.includes('[[' + prefix)) prefix += '_';
+    for (const el of [...tables, ...paragraphs]) {
+      if (!root.contains(el)) continue;
+      const token = '[[' + prefix + blocks.length + ']]';
+      blocks.push(el.outerHTML);
+      el.replaceWith(document.createTextNode(token));
+    }
+    const tokenRe = new RegExp('\\[\\[' + prefix + '(\\d+)\\]\\]', 'g');
+    return {
+      html: template.innerHTML,
+      restore: value => (value || '').replace(tokenRe, (match, n) => blocks[Number(n)] ?? match)
+    };
+  }
+
+  // Cognitive tags are authoring metadata, never student-facing text.
+  // Handle tags split over inline Word formatting and remove tag-only wrappers
+  // so a bold level label cannot be mistaken for a styled correct answer.
+  function stripCognitiveLabels(html) {
+    const value = String(html || '');
+    const gap = '(?:\\s|&nbsp;|<\\/?(?:b|strong|i|em|u|span|font|sup|sub)\\b[^>]*>)*';
+    const label = '\\[' + gap + '(?:N' + gap + 'B|T' + gap + 'H|V' + gap + 'D(?:' + gap + 'C)?)' + gap + '\\]';
+    let clean = value.replace(new RegExp(label, 'gi'), '');
+    if (clean === value) return value;
+    let previous;
+    do {
+      previous = clean;
+      clean = clean.replace(/<(b|strong|u|i|em|span|font|p|div)\b[^>]*>(?:\s|&nbsp;|<br\s*\/?>)*<\/\1>/gi, '');
+    } while (clean !== previous);
+    // The question splitter can remove opening formatting at the start.
+    return clean.replace(/^(?:\s*<\/(?:b|strong|u|i|em|span|font)>)+/gi, '');
+  }
+
   function parseHTMLToJSON(htmlText) {
+    const protectedBlocks = protectExamBlocks(htmlText);
+    htmlText = autoFixHTML(protectedBlocks.html);
     let imgMap = [];
     htmlText = htmlText.replace(/<img[^>]+>/gi, match => { imgMap.push(match); return `[[IMG_${imgMap.length - 1}]]`; });
     
     htmlText = htmlText.replace(/Thí\s*sinh\s*trả\s*lời\s*từ\s*câu[^<]*?đến\s*câu[^<.]*[.]?/gi, "");
 
-    const reP2 = /PH(?:ẦN|AN)\s*(?:II|2)\b/i;
-    const reP3 = /PH(?:ẦN|AN)\s*(?:III|3)\b/i;
+    const reP2 = /PH(?:ẦN|AN)(?:<[^>]+>|\s|&nbsp;)*(?:II|2)\b/i;
+    const reP3 = /PH(?:ẦN|AN)(?:<[^>]+>|\s|&nbsp;)*(?:III|3)\b/i;
     let idxP2 = htmlText.search(reP2); let idxP3 = htmlText.search(reP3);
 
     if (idxP2 !== -1 && idxP3 !== -1 && idxP3 < idxP2) idxP3 = -1;
 
     let p1H = htmlText, p2H = "", p3H = "";
-    if (idxP2 !== -1 && idxP3 !== -1) { p1H = htmlText.substring(0, idxP2); p2H = htmlText.substring(idxP2, idxP3); p3H = htmlText.substring(idxP3); } 
-    else if (idxP2 !== -1) { p1H = htmlText.substring(0, idxP2); p2H = htmlText.substring(idxP2); }
+    if (idxP2 !== -1 && idxP3 !== -1) {
+        p1H = htmlText.substring(0, idxP2);
+        p2H = htmlText.substring(idxP2, idxP3);
+        p3H = htmlText.substring(idxP3);
+    }
+    else if (idxP2 !== -1) {
+        p1H = htmlText.substring(0, idxP2);
+        p2H = htmlText.substring(idxP2);
+    }
+    else if (idxP3 !== -1) {
+        p1H = htmlText.substring(0, idxP3);
+        p3H = htmlText.substring(idxP3);
+    }
 
     const cleanContent = h => (h||"").replace(/<\/?(p|div|ul|ol|li|span|font)[^>]*>/gi, '<br>').replace(/(<br>\s*)+/gi, '<br>').replace(/^<br>|<br>$/gi, '').replace(/<[^>]*$/g, '').trim();
     const cleanAns = h => (h||"").replace(/<[^>]+>/g, ' ').replace(/<[^>]*$/g, '').replace(/\s+/g, ' ').trim();
@@ -596,7 +704,7 @@
 
     // HÀM XỬ LÝ CHUNG CHO 1 CÂU HỎI CON
     const parseSingleQuestion = (qData, phan, sharedLeadHtml = null) => {
-        let h = qData.html;
+        let h = phan === "2" ? stripCognitiveLabels(qData.html) : qData.html;
         
         // --- Xử lý tách đáp án ---
         let extractedOpts = null, ansL = "", nDung = "";
@@ -738,7 +846,8 @@
         groups.forEach(g => {
             if (g.isGroup) {
                 // Đóng gói leadHtml để truyền cho từng câu con
-                let leadHtml = `<b><i>${cleanContent(g.leadHtml)}</i></b>`;
+                let leadHtml = cleanContent(g.leadHtml);
+                if (protectedBlocks.restore(leadHtml) === leadHtml) leadHtml = `<b><i>${leadHtml}</i></b>`;
                 g.childQuestions.forEach(cq => {
                     parseSingleQuestion(cq, phanStr, leadHtml);
                 });
@@ -755,7 +864,8 @@
     // Khôi phục hình ảnh
     questions.forEach(q => {
         let r = (t) => (t||"").replace(/\[\[IMG_(\d+)\]\]/g, (m, p1) => imgMap[parseInt(p1)] || m);
-        q.NoiDung = r(q.NoiDung); q.DapAnA = r(q.DapAnA); q.DapAnB = r(q.DapAnB); q.DapAnC = r(q.DapAnC); q.DapAnD = r(q.DapAnD);
+        q.NoiDung = protectedBlocks.restore(r(q.Phan === "2" ? stripCognitiveLabels(q.NoiDung) : q.NoiDung));
+        for (const key of ['DapAnA','DapAnB','DapAnC','DapAnD']) q[key] = protectedBlocks.restore(r(q[key]));
     });
 
     if(questions.length===0) return {hopLe:false, thongBao:"⛔ Không tìm thấy câu hỏi hợp lệ. Hãy kiểm tra lại file Word."};
@@ -850,33 +960,131 @@
   // ==========================================
   function safeTextForWord(htmlCode) {
     if(!htmlCode) return "";
-    let t = document.createElement('div'); t.innerHTML = htmlCode;
+    let t = document.createElement('div'); t.innerHTML = stripCognitiveLabels(htmlCode);
     t.querySelectorAll('img').forEach(img => {
       if(img.parentElement && img.parentElement.getAttribute('align') === 'center') return;
       let div = document.createElement('div'); div.setAttribute('align', 'center'); div.style.margin = '6pt 0';
       img.parentNode.insertBefore(div, img); div.appendChild(img);
     });
     t.querySelectorAll('table').forEach(tbl => {
-      tbl.setAttribute('border','1'); tbl.setAttribute('cellpadding','5'); tbl.setAttribute('cellspacing','0');
-      tbl.style.borderCollapse='collapse'; tbl.style.width='80%'; tbl.style.margin='6pt auto'; tbl.setAttribute('align','center');
+      tbl.setAttribute('border','1'); tbl.setAttribute('cellpadding', tbl.rows && Array.from(tbl.rows).some(row => row.cells.length >= 8) ? '2' : '5'); tbl.setAttribute('cellspacing','0');
+      tbl.style.borderCollapse='collapse';
+      tbl.setAttribute('data-damsan-exam-table','1');
+      tbl.style.width='100%';
+      tbl.style.maxWidth='100%';
+      tbl.style.tableLayout='auto';
+      if (!tbl.style.margin) tbl.style.margin='6pt auto';
+      if (!tbl.getAttribute('align')) tbl.setAttribute('align','center');
     });
-    return t.innerHTML.replace(/<br\s*\/?>/gi, '</p><p>').replace(/<p>\s*<\/p>/gi, '').trim();
+    return t.innerHTML.trim();
+  }
+
+  function questionContentHtml(label, htmlCode) {
+    const safe = safeTextForWord(htmlCode);
+    // Block-level content must never be placed inside a paragraph (quirks
+    // mode leaves tables nested inside p, where the DOCX exporter reads text).
+    const tag = /<(?:table|div|p|br)\b/i.test(safe) ? 'div' : 'p';
+    return '<' + tag + '><b>' + label + ':</b> ' + safe + '</' + tag + '>';
+  }
+
+  let choiceMeasureCanvas = null;
+
+  function choicePlainText(htmlCode) {
+    const holder = document.createElement('div');
+    holder.innerHTML = htmlCode || '';
+    return (holder.textContent || holder.innerText || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function choiceHasComplexBlock(htmlCode) {
+    return /<(?:img|table|br)\b/i.test(String(htmlCode || ''));
+  }
+
+  function printableContentWidthPt() {
+    const leftEl = document.getElementById('fp_margin_left');
+    const rightEl = document.getElementById('fp_margin_right');
+    const leftCm = Number(leftEl && leftEl.value) || 2;
+    const rightCm = Number(rightEl && rightEl.value) || 2;
+    return Math.max(280, 595.3 - cmToPt(leftCm) - cmToPt(rightCm));
+  }
+
+  function measureChoiceWidthPt(label, htmlCode) {
+    if (choiceHasComplexBlock(htmlCode)) return Number.POSITIVE_INFINITY;
+
+    const bodyCfg = fpConfig.body || {};
+    const sizePt = Number(bodyCfg.size) || 12;
+    const fontName = bodyCfg.font || 'Times New Roman';
+    const text = label + ' ' + choicePlainText(htmlCode);
+
+    try {
+      if (!choiceMeasureCanvas) choiceMeasureCanvas = document.createElement('canvas');
+      const ctx = choiceMeasureCanvas.getContext('2d');
+      if (ctx) {
+        ctx.font = sizePt + 'pt "' + fontName.replace(/"/g, '') + '"';
+        return ctx.measureText(text).width * 72 / 96;
+      }
+    } catch (e) {}
+
+    // Conservative fallback when canvas measurement is unavailable.
+    return text.length * sizePt * 0.48;
+  }
+
+  function getChoiceColumnCount(a, b, c, d) {
+    const raw = [a, b, c, d];
+    if (raw.some(choiceHasComplexBlock)) return 1;
+
+    const labels = ['A.', 'B.', 'C.', 'D.'];
+    const widths = raw.map((value, index) => measureChoiceWidthPt(labels[index], value));
+    const contentWidth = printableContentWidthPt();
+
+    // Reserve breathing room inside every invisible cell so Word never crowds choices.
+    const fourColumnLimit = contentWidth / 4 - 8;
+    if (widths.every(width => width <= fourColumnLimit)) return 4;
+
+    const twoColumnLimit = contentWidth / 2 - 10;
+    if (widths.every(width => width <= twoColumnLimit)) return 2;
+
+    return 1;
+  }
+
+  function choiceItemHtml(label, safeHtml) {
+    return '<span class="choice-item" data-choice-item="1">' + label + ' ' + safeHtml + '</span>';
+  }
+
+  function choiceRowHtml(items, columns, isPreview) {
+    const gap = columns === 4 ? '0' : '0';
+    return '<p class="choice-tab-row choice-cols-' + columns + '" data-choice-columns="' + columns + '" '
+      + 'style="margin:' + (isPreview ? '4px' : '0') + ' 0 0 0; text-align:left; '
+      + 'display:grid; grid-template-columns:repeat(' + columns + ', minmax(0, 1fr)); column-gap:' + gap + ';">'
+      + items.join('')
+      + '</p>';
   }
 
   function getLayoutHtml(a, b, c, d, isPreview = false) {
-    let sa=safeTextForWord(a), sb=safeTextForWord(b), sc=safeTextForWord(c), sd=safeTextForWord(d);
-    let maxL = Math.max(sa.length, sb.length, sc.length, sd.length) + (a.includes('<img')||b.includes('<img')||c.includes('<img')||d.includes('<img')?40:0);
-    
-    if (isPreview) {
-      if (maxL > 35) return `<div style="margin-top:4px;"><div>A. ${sa}</div><div>B. ${sb}</div><div>C. ${sc}</div><div>D. ${sd}</div></div>`;
-      if (maxL > 14) return `<div style="margin-top:4px;"><div class="preview-flex-row"><div class="preview-flex-col">A. ${sa}</div><div class="preview-flex-col">B. ${sb}</div></div><div class="preview-flex-row"><div class="preview-flex-col">C. ${sc}</div><div class="preview-flex-col">D. ${sd}</div></div></div>`;
-      return `<div class="preview-flex-row" style="margin-top:4px;"><div class="preview-flex-col">A. ${sa}</div><div class="preview-flex-col">B. ${sb}</div><div class="preview-flex-col">C. ${sc}</div><div class="preview-flex-col">D. ${sd}</div></div>`;
-    } else {
-      const t = `<span style="mso-tab-count:1">&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;</span>`;
-      if (maxL > 35) return `<p>A. ${sa}</p><p>B. ${sb}</p><p>C. ${sc}</p><p>D. ${sd}</p>`;
-      if (maxL > 14) return `<p style="tab-stops:240.0pt;">A. ${sa}${t}B. ${sb}</p><p style="tab-stops:240.0pt;">C. ${sc}${t}D. ${sd}</p>`;
-      return `<p style="tab-stops:120.0pt 240.0pt 360.0pt;">A. ${sa}${t}B. ${sb}${t}C. ${sc}${t}D. ${sd}</p>`;
+    const raw = [a, b, c, d];
+    const safe = raw.map(safeTextForWord);
+    const labels = ['A.', 'B.', 'C.', 'D.'];
+    const columns = getChoiceColumnCount(a, b, c, d);
+
+    if (columns === 1 && raw.some(choiceHasComplexBlock)) {
+      return safe.map((value, index) =>
+        '<div class="choice-single-block" data-choice-columns="1" style="margin:0; text-align:left;">'
+        + '<span class="choice-label">' + labels[index] + ' </span>' + value
+        + '</div>'
+      ).join('');
     }
+
+    const rows = [];
+    for (let start = 0; start < 4; start += columns) {
+      const items = [];
+      for (let offset = 0; offset < columns; offset++) {
+        const index = start + offset;
+        if (index < 4) items.push(choiceItemHtml(labels[index], safe[index]));
+      }
+      rows.push(choiceRowHtml(items, columns, isPreview));
+    }
+    return rows.join('');
   }
 
   function renderLine(cfgKey, text) {
@@ -960,8 +1168,11 @@
     <p style="text-align:center; font-style:italic; font-size:12pt; margin-top:0;">Học sinh không được sử dụng tài liệu khi làm bài.</p>
     </div>`;
 
-    document.getElementById('previewContent').innerHTML = content;
+    const previewContent = document.getElementById('previewContent');
+    previewContent.innerHTML = content;
+    previewContent.scrollTop = 0;
     document.getElementById('previewModal').style.display = 'flex';
+    requestAnimationFrame(() => { previewContent.scrollTop = 0; });
   }
   function closePreview() { document.getElementById('previewModal').style.display = 'none'; }
 
@@ -985,7 +1196,7 @@
 
     if (onlyExam) {
       maDes.forEach((md) => {
-        let content = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+        let content = `<!DOCTYPE html><html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
 <head><meta charset="utf-8"><title>Đề ${md}</title>
 <style>
 @page WordSection1 { size: 595.3pt 841.9pt; margin: ${top}pt ${right}pt ${bot}pt ${left}pt; mso-footer-margin: 28.35pt; mso-footer: f1; }
@@ -1024,15 +1235,15 @@ table { width: 100%; border-collapse: collapse; border: none; }
 
         if(p1.length) { 
           content += `<p style="font-weight:bold; text-align:justify; font-style:normal; margin-top:12pt; margin-bottom:6pt;">PHẦN I. Câu trắc nghiệm nhiều phương án lựa chọn. Thí sinh trả lời từ câu 1 đến câu ${p1.length}. Mỗi câu hỏi thí sinh chỉ chọn một phương án.</p>`; 
-          p1.forEach(c => { content += `<p><b>Câu ${c.CauSo.split('_')[1]}:</b> ${safeTextForWord(c.NoiDung)}</p>` + getLayoutHtml(c.DapAnA, c.DapAnB, c.DapAnC, c.DapAnD); }); 
+          p1.forEach(c => { content += `${questionContentHtml('Câu ' + c.CauSo.split('_')[1], c.NoiDung)}` + getLayoutHtml(c.DapAnA, c.DapAnB, c.DapAnC, c.DapAnD); });
         }
         if(p2.length) { 
           content += `<p style="font-weight:bold; text-align:justify; font-style:normal; margin-top:12pt; margin-bottom:6pt;">PHẦN II. Câu trắc nghiệm đúng sai. Thí sinh trả lời từ câu 1 đến câu ${p2.length}. Trong mỗi ý a), b), c), d) ở mỗi câu, thí sinh chọn đúng hoặc sai.</p>`; 
-          p2.forEach(c => { content += `<p><b>Câu ${c.CauSo.split('_')[1]}:</b> ${safeTextForWord(c.NoiDung)}</p><p style="margin-left: 14pt;">a) ${safeTextForWord(c.DapAnA)}</p><p style="margin-left: 14pt;">b) ${safeTextForWord(c.DapAnB)}</p><p style="margin-left: 14pt;">c) ${safeTextForWord(c.DapAnC)}</p><p style="margin-left: 14pt;">d) ${safeTextForWord(c.DapAnD)}</p>`; }); 
+          p2.forEach(c => { content += `${questionContentHtml('Câu ' + c.CauSo.split('_')[1], c.NoiDung)}<div style="margin-left: 14pt;">a) ${safeTextForWord(c.DapAnA)}</div><div style="margin-left: 14pt;">b) ${safeTextForWord(c.DapAnB)}</div><div style="margin-left: 14pt;">c) ${safeTextForWord(c.DapAnC)}</div><div style="margin-left: 14pt;">d) ${safeTextForWord(c.DapAnD)}</div>`; });
         }
         if(p3.length) { 
           content += `<p style="font-weight:bold; text-align:justify; font-style:normal; margin-top:12pt; margin-bottom:6pt;">PHẦN III. Câu trắc nghiệm trả lời ngắn. Thí sinh trả lời từ câu 1 đến câu ${p3.length}.</p>`; 
-          p3.forEach(c => { content += `<p><b>Câu ${c.CauSo.split('_')[1]}:</b> ${safeTextForWord(c.NoiDung)}</p>`; }); 
+          p3.forEach(c => { content += `${questionContentHtml('Câu ' + c.CauSo.split('_')[1], c.NoiDung)}`; });
         }
 
         content += `<p style="text-align:center; font-weight:bold; font-style:normal; font-size:12pt; margin-top:20pt; margin-bottom:6pt;">----------HẾT---------</p>
@@ -1042,7 +1253,7 @@ table { width: 100%; border-collapse: collapse; border: none; }
 </div>
 </div></body></html>`;
 
-        try { downloadWord(content, `DeThi_MaDe_${md}.doc`); } catch(e) { alert("Lỗi khi tải file Word Đề: " + e.message); }
+        try { downloadWord(content, `DeThi_MaDe_${md}.docx`); } catch(e) { alert("Lỗi khi tải file Word Đề: " + e.message); }
       });
     }
 
@@ -1090,7 +1301,7 @@ table { width: 100%; border-collapse: collapse; border: none; }
     let left = cmToPt(document.getElementById("fp_margin_left").value); let right = cmToPt(document.getElementById("fp_margin_right").value);
     let monText = lop ? `Môn: ${m} - Lớp: ${lop}` : `Môn: ${m}`;
 
-    let content = `<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
+    let content = `<!DOCTYPE html><html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w="urn:schemas-microsoft-com:office:word" xmlns="http://www.w3.org/TR/REC-html40">
 <head><meta charset="utf-8"><title>Đáp Án</title>
 <style>
 @page WordSection1 { size: 595.3pt 841.9pt; margin: ${top}pt ${right}pt ${bot}pt ${left}pt; mso-footer: f1; mso-footer-margin: 28.35pt; }
@@ -1139,13 +1350,37 @@ table.da th, table.da td { border: 1px solid black; padding: 5px; } table.da th 
 
     content += `<div style="mso-element:footer" id="f1"><p class="MsoFooter">Trang <span style='mso-field-code:" PAGE "'></span> / <span style='mso-field-code:" NUMPAGES "'></span></p></div></div></body></html>`;
     
-    try { downloadWord(content, `DapAn_CacMaDe.doc`); } catch(e) { alert("Lỗi khi tải file Word Đáp án: " + e.message); }
+    try { downloadWord(content, `DapAn_CacMaDe.docx`); } catch(e) { alert("Lỗi khi tải file Word Đáp án: " + e.message); }
+  }
+
+  function nativeDocxExportOptions(html, filename) {
+    return {
+      html,
+      filename: String(filename || 'DeThi.docx'),
+      bodyStyle: JSON.parse(JSON.stringify(fpConfig.body || {})),
+      marginsCm: {
+        top: document.getElementById("fp_margin_top").value,
+        bottom: document.getElementById("fp_margin_bottom").value,
+        left: document.getElementById("fp_margin_left").value,
+        right: document.getElementById("fp_margin_right").value
+      }
+    };
   }
 
   function downloadWord(html, filename){
-    const blob = new Blob(['\ufeff', html], { type: 'application/msword' });
-    const link = document.createElement('a'); link.href = URL.createObjectURL(blob); link.download = filename;
-    document.body.appendChild(link); link.click(); document.body.removeChild(link);
+    if (!window.DamSanDocxExporter || typeof window.DamSanDocxExporter.downloadHtml !== 'function') {
+      alert("Lỗi khi tải bộ tạo DOCX chuẩn. Chưa xuất file để tránh tạo Word giả.");
+      return;
+    }
+
+    window.DamSanDocxExporter.downloadHtml(nativeDocxExportOptions(html, filename))
+      .then(result => {
+        console.log("Native DOCX exported:", result.filename, result.size);
+      })
+      .catch(error => {
+        console.error("Native DOCX export failed:", error);
+        alert("Không thể tạo file Word chuẩn (.docx): " + (error && error.message ? error.message : error));
+      });
   }
 
   function exportWordAll(){ xuatBaoCaoWord(true, true); }
